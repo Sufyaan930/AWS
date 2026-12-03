@@ -1,0 +1,367 @@
+import threading
+import webbrowser
+
+import pyodbc
+from flask import Flask, flash, redirect, render_template_string, request, url_for
+
+# ---------- CONNECTION SETTINGS ----------
+SERVER = r"(localdb)\MSSQLLocalDB"
+DATABASE = "AWS"
+DRIVER = "ODBC Driver 17 for SQL Server"
+
+CONN_STR = (
+    f"DRIVER={{{DRIVER}}};SERVER={SERVER};DATABASE={DATABASE};"
+    "Trusted_Connection=yes;TrustServerCertificate=yes;"
+)
+
+# ---------- DROPDOWN VALUES ----------
+ISLANDS = ["Mauritius", "Rodrigues", "Agalega"]
+TYPES = ["Pulsonic", "Sutron", "Degreane"]
+MODELS = ["Xaria", "Auria"]
+
+# ---------- TABLE LAYOUT ----------
+ID_COL = "stid"
+TYPE_COL = "sttype"
+MODEL_COL = "stmodel"
+MODEL_TYPE = "Degreane"  # the only type that has a model
+
+FIELDS = [
+    {"col": "stname", "label": "Station name", "kind": "text", "required": True},
+    {"col": "island", "label": "Island", "kind": "select", "options": ISLANDS},
+    {"col": "stlocation", "label": "Location", "kind": "text"},
+    {"col": TYPE_COL, "label": "Type", "kind": "select", "options": TYPES},
+    {"col": MODEL_COL, "label": "Model", "kind": "select", "options": MODELS},
+]
+REQUIRED_COL = "stname"
+
+COLS = [f["col"] for f in FIELDS]
+SELECT_SQL = f"SELECT {ID_COL}, {', '.join(COLS)} FROM stations ORDER BY {ID_COL}"
+INSERT_SQL = (
+    f"INSERT INTO stations ({', '.join(COLS)}) "
+    f"VALUES ({', '.join('?' for _ in COLS)})"
+)
+UPDATE_SQL = (
+    f"UPDATE stations SET {', '.join(c + ' = ?' for c in COLS)} WHERE {ID_COL} = ?"
+)
+DELETE_SQL = f"DELETE FROM stations WHERE {ID_COL} = ?"
+
+app = Flask(__name__)
+app.secret_key = "change-this-to-any-random-text"  # needed for flash messages
+
+
+def get_connection():
+    return pyodbc.connect(CONN_STR)
+
+
+def form_values():
+    """Read the submitted fields. Empty -> None. Model only allowed for Degreane."""
+    vals = {c: request.form.get(c, "").strip() or None for c in COLS}
+    if vals[TYPE_COL] != MODEL_TYPE:
+        vals[MODEL_COL] = None
+    return [vals[c] for c in COLS]
+
+
+def run_write(sql, params, success_message):
+    try:
+        with get_connection() as conn:
+            conn.cursor().execute(sql, params)
+            conn.commit()
+        flash(success_message, "success")
+    except Exception as e:
+        flash(f"Database error: {e}", "error")
+
+
+PAGE = """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stations Manager</title>
+  <style>
+    :root {
+      --bg: #f4f6fb;
+      --card: #ffffff;
+      --text: #1f2937;
+      --muted: #6b7280;
+      --border: #d9dee8;
+      --primary: #2563eb;
+      --primary-dark: #1d4ed8;
+      --danger: #dc2626;
+      --danger-dark: #b91c1c;
+      --success-bg: #e8f7ee;
+      --success-text: #166534;
+      --error-bg: #fde8e8;
+      --error-text: #9b1c1c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      background: var(--primary);
+      color: #fff;
+      padding: 20px 24px;
+      box-shadow: 0 2px 6px rgba(0,0,0,.15);
+    }
+    header h1 { margin: 0; font-size: 1.5rem; }
+    header p { margin: 4px 0 0; opacity: .85; font-size: .95rem; }
+    main { max-width: 1200px; margin: 24px auto; padding: 0 16px 40px; }
+
+    .card {
+      background: var(--card);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 24px;
+      box-shadow: 0 1px 4px rgba(0,0,0,.08);
+    }
+    .card h2 { margin: 0 0 16px; font-size: 1.15rem; }
+
+    .msg { padding: 12px 14px; border-radius: 8px; margin-bottom: 16px; font-size: .95rem; }
+    .msg.success { background: var(--success-bg); color: var(--success-text); }
+    .msg.error { background: var(--error-bg); color: var(--error-text); }
+
+    /* Add form */
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 14px;
+      align-items: end;
+    }
+    .field label { display: block; font-size: .85rem; font-weight: 600; margin-bottom: 5px; }
+    .field label .req { color: var(--danger); }
+
+    input[type=text], select {
+      width: 100%;
+      padding: 9px 10px;
+      font-size: .95rem;
+      font-family: inherit;
+      color: var(--text);
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      transition: border-color .15s, box-shadow .15s;
+    }
+    input[type=text]:focus, select:focus {
+      outline: none;
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(37,99,235,.18);
+    }
+    select:disabled {
+      background: #eef0f4;
+      color: #9aa1ad;
+      cursor: not-allowed;
+    }
+
+    .hint { font-size: .8rem; color: var(--muted); margin-top: 12px; }
+
+    button {
+      font-family: inherit;
+      font-size: .9rem;
+      font-weight: 600;
+      padding: 9px 16px;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      color: #fff;
+      transition: background .15s;
+    }
+    .btn-primary { background: var(--primary); }
+    .btn-primary:hover { background: var(--primary-dark); }
+    .btn-danger { background: var(--danger); }
+    .btn-danger:hover { background: var(--danger-dark); }
+    .btn-save { background: #059669; }
+    .btn-save:hover { background: #047857; }
+
+    /* Table */
+    .wrap { overflow-x: auto; }
+    table { width: 100%; min-width: 960px; border-collapse: collapse; }
+    thead th {
+      background: #eef2ff;
+      color: #374151;
+      font-size: .8rem;
+      text-transform: uppercase;
+      letter-spacing: .04em;
+      text-align: left;
+      padding: 10px 8px;
+      border-bottom: 2px solid var(--border);
+    }
+    tbody td { padding: 8px; border-bottom: 1px solid #edf0f5; vertical-align: middle; }
+    tbody tr:hover { background: #f8faff; }
+    td.id { color: var(--muted); font-weight: 600; width: 50px; }
+    td.actions { white-space: nowrap; width: 160px; }
+    td.actions form { display: inline; }
+    td.actions button { padding: 7px 12px; }
+    .empty { text-align: center; color: var(--muted); padding: 30px 0; }
+    .count { color: var(--muted); font-weight: 400; font-size: .9rem; }
+  </style>
+</head>
+<body>
+
+{% macro control(f, value, form_id=None) %}
+  {% if f.kind == 'select' %}
+    <select name="{{ f.col }}"
+            {% if form_id %}form="{{ form_id }}"{% endif %}
+            {% if f.col == type_col %}data-role="type"{% endif %}
+            aria-label="{{ f.label }}">
+      <option value="">Select {{ f.label|lower }}</option>
+      {% for o in f.options %}
+        <option value="{{ o }}" {% if o == value %}selected{% endif %}>{{ o }}</option>
+      {% endfor %}
+      {% if value and value not in f.options %}
+        <option value="{{ value }}" selected>{{ value }}</option>
+      {% endif %}
+    </select>
+  {% else %}
+    <input type="text" name="{{ f.col }}" value="{{ value or '' }}"
+           placeholder="{{ f.label }}" aria-label="{{ f.label }}"
+           {% if form_id %}form="{{ form_id }}"{% endif %}
+           {% if f.required %}required{% endif %}>
+  {% endif %}
+{% endmacro %}
+
+<header>
+  <h1>Stations Manager</h1>
+  <p>Add, edit and remove weather stations</p>
+</header>
+
+<main>
+  {% for category, message in get_flashed_messages(with_categories=true) %}
+    <div class="msg {{ category }}">{{ message }}</div>
+  {% endfor %}
+
+  {% if error %}<div class="msg error">{{ error }}</div>{% endif %}
+
+  <section class="card">
+    <h2>Add a new station</h2>
+    <form method="post" action="{{ url_for('add') }}">
+      <div class="grid">
+        {% for f in fields %}
+          <div class="field">
+            <label>{{ f.label }}{% if f.required %} <span class="req">*</span>{% endif %}</label>
+            {{ control(f, None) }}
+          </div>
+        {% endfor %}
+        <div class="field">
+          <button type="submit" class="btn-primary">Add station</button>
+        </div>
+      </div>
+      <p class="hint">The model can only be chosen when the type is {{ model_type }}.</p>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>All stations <span class="count">({{ stations|length }})</span></h2>
+    <div class="wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            {% for f in fields %}<th>{{ f.label }}</th>{% endfor %}
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for s in stations %}
+          <tr>
+            <td class="id">{{ s[id_col] }}</td>
+            {% for f in fields %}
+              <td>{{ control(f, s[f.col], 'u' ~ s[id_col]) }}</td>
+            {% endfor %}
+            <td class="actions">
+              <form id="u{{ s[id_col] }}" method="post"
+                    action="{{ url_for('update', station_id=s[id_col]) }}">
+                <button type="submit" class="btn-save">Save</button>
+              </form>
+              <form method="post" action="{{ url_for('delete', station_id=s[id_col]) }}"
+                    onsubmit="return confirm('Delete this station?');">
+                <button type="submit" class="btn-danger">Delete</button>
+              </form>
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="{{ fields|length + 2 }}" class="empty">No stations yet. Add your first one above.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+  const MODEL_COL = {{ model_col|tojson }};
+  const MODEL_TYPE = {{ model_type|tojson }};
+
+  // Enable the model dropdown only when the type is the one that has models
+  function syncModel(typeSelect) {
+    const form = typeSelect.form;
+    if (!form) return;
+    const model = form.elements[MODEL_COL];
+    if (!model) return;
+    const enabled = typeSelect.value === MODEL_TYPE;
+    model.disabled = !enabled;
+    if (!enabled) model.value = "";
+    model.options[0].textContent = enabled ? "Select model" : "N/A";
+  }
+
+  document.querySelectorAll('select[data-role="type"]').forEach(function (sel) {
+    sel.addEventListener("change", function () { syncModel(sel); });
+    syncModel(sel);
+  });
+</script>
+
+</body>
+</html>
+"""
+
+
+@app.route("/")
+def index():
+    stations, error = [], None
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(SELECT_SQL)
+            names = [d[0] for d in cur.description]
+            stations = [dict(zip(names, row)) for row in cur.fetchall()]
+    except Exception as e:
+        error = f"Database error: {e}"
+    return render_template_string(
+        PAGE,
+        stations=stations, error=error, fields=FIELDS, id_col=ID_COL,
+        type_col=TYPE_COL, model_col=MODEL_COL, model_type=MODEL_TYPE,
+    )
+
+
+@app.route("/add", methods=["POST"])
+def add():
+    values = form_values()
+    if values[COLS.index(REQUIRED_COL)]:
+        run_write(INSERT_SQL, values, "Station added.")
+    else:
+        flash("Station name is required.", "error")
+    return redirect(url_for("index"))
+
+
+@app.route("/update/<int:station_id>", methods=["POST"])
+def update(station_id):
+    values = form_values()
+    if values[COLS.index(REQUIRED_COL)]:
+        run_write(UPDATE_SQL, values + [station_id], "Station updated.")
+    else:
+        flash("Station name is required.", "error")
+    return redirect(url_for("index"))
+
+
+@app.route("/delete/<int:station_id>", methods=["POST"])
+def delete(station_id):
+    run_write(DELETE_SQL, (station_id,), "Station deleted.")
+    return redirect(url_for("index"))
+
+
+if __name__ == "__main__":
+    threading.Timer(1.0, lambda: webbrowser.open("http://127.0.0.1:5000")).start()
+    app.run(debug=False)
