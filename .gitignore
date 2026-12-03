@@ -1,0 +1,20 @@
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Local secrets
+.env
+
+# SQL Server database files and backups (use the exported .sql script instead)
+*.mdf
+*.ldf
+*.bak
+
+# Editors
+.vscode/
+.idea/
+
+# Windows
+Thumbs.db
