@@ -37,19 +37,24 @@ PORT = 5000
 # =====================================================
 ISLANDS = ["Mauritius", "Rodrigues", "Agalega"]
 TYPES = ["Pulsonic", "Sutron", "Degreane"]
-MODELS = ["Xaria", "Auria"]
+
+# Which models each type has (types not listed here have no model)
+MODELS_BY_TYPE = {
+    "Pulsonic": ["Full Synoptic", "Automatic Rain Gauge"],
+    "Degreane": ["Xaria", "Auria"],
+}
 
 ID_COL = "stid"
 TYPE_COL = "sttype"
 MODEL_COL = "stmodel"
-MODEL_TYPE = "Degreane"  # the only type that has a model
 
 FIELDS = [
     {"col": "stname", "label": "Station name", "kind": "text", "required": True},
     {"col": "island", "label": "Island", "kind": "select", "options": ISLANDS},
     {"col": "stlocation", "label": "Location", "kind": "text"},
     {"col": TYPE_COL, "label": "Type", "kind": "select", "options": TYPES},
-    {"col": MODEL_COL, "label": "Model", "kind": "select", "options": MODELS},
+    # Model options are filled in by JavaScript, based on the selected type
+    {"col": MODEL_COL, "label": "Model", "kind": "select", "options": []},
 ]
 REQUIRED_COL = "stname"
 
@@ -121,10 +126,11 @@ def safe_next(target):
     return url_for("stations")
 
 
-def form_values():
-    """Read the submitted fields. Empty -> None. Model only allowed for Degreane."""
-    vals = {c: request.form.get(c, "").strip() or None for c in COLS}
-    if vals[TYPE_COL] != MODEL_TYPE:
+def form_values(suffix=""):
+    """Read the submitted fields. Empty -> None. Model must belong to the chosen type.
+    suffix is used by the bulk save, where fields are named like stname_12."""
+    vals = {c: request.form.get(c + suffix, "").strip() or None for c in COLS}
+    if vals[MODEL_COL] not in MODELS_BY_TYPE.get(vals[TYPE_COL], []):
         vals[MODEL_COL] = None
     return [vals[c] for c in COLS]
 
@@ -271,6 +277,7 @@ PAGE = """
                padding: 10px 8px; border-bottom: 2px solid var(--border); }
     tbody td { padding: 8px; border-bottom: 1px solid #edf0f5; vertical-align: middle; }
     tbody tr:hover { background: #f8faff; }
+    tbody tr.dirty, tbody tr.dirty:hover { background: #fff8e1; }
     td.id { color: var(--muted); font-weight: 600; width: 50px; }
     td.actions { white-space: nowrap; width: 160px; }
     td.actions form { display: inline; }
@@ -286,12 +293,13 @@ PAGE = """
     <select name="{{ f.col }}"
             {% if form_id %}form="{{ form_id }}"{% endif %}
             {% if f.col == type_col %}data-role="type"{% endif %}
+            {% if f.col == model_col %}data-value="{{ value or '' }}"{% endif %}
             aria-label="{{ f.label }}">
       <option value="">Select {{ f.label|lower }}</option>
       {% for o in f.options %}
         <option value="{{ o }}" {% if o == value %}selected{% endif %}>{{ o }}</option>
       {% endfor %}
-      {% if value and value not in f.options %}
+      {% if value and value not in f.options and f.col != model_col %}
         <option value="{{ value }}" selected>{{ value }}</option>
       {% endif %}
     </select>
@@ -326,7 +334,7 @@ PAGE = """
 
   <section class="card">
     <h2>Add a new station</h2>
-    <form method="post" action="{{ url_for('add') }}">
+    <form id="addForm" method="post" action="{{ url_for('add') }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="grid">
         {% for f in fields %}
@@ -336,10 +344,10 @@ PAGE = """
           </div>
         {% endfor %}
         <div class="field">
-          <button type="submit" class="btn-primary">+ Add station</button>
+          <button type="submit" class="btn-primary">Add station</button>
         </div>
       </div>
-      <p class="hint">The model can only be chosen when the type is {{ model_type }}.</p>
+      <p class="hint">A model can be chosen for these types: {{ models_by_type.keys()|join(', ') }}. Tip: press Ctrl+S to save. Edited rows are highlighted, and Ctrl+S saves all of them at once.</p>
     </form>
   </section>
 
@@ -385,23 +393,91 @@ PAGE = """
 
 <script>
   const MODEL_COL = {{ model_col|tojson }};
-  const MODEL_TYPE = {{ model_type|tojson }};
+  const MODELS_BY_TYPE = {{ models_by_type|tojson }};
 
-  // Enable the model dropdown only when the type is the one that has models
-  function syncModel(typeSelect) {
+  // Fill the model dropdown with the models of the selected type.
+  // No models for that type -> dropdown disabled and shows "N/A".
+  function syncModel(typeSelect, keepSaved) {
     const form = typeSelect.form;
     if (!form) return;
     const model = form.elements[MODEL_COL];
     if (!model) return;
-    const enabled = typeSelect.value === MODEL_TYPE;
-    model.disabled = !enabled;
-    if (!enabled) model.value = "";
-    model.options[0].textContent = enabled ? "Select model" : "N/A";
+
+    const models = MODELS_BY_TYPE[typeSelect.value] || [];
+    const current = keepSaved ? model.dataset.value : model.value;
+
+    model.innerHTML = "";
+    model.add(new Option(models.length ? "Select model" : "N/A", ""));
+    models.forEach(function (m) { model.add(new Option(m, m)); });
+
+    model.value = models.indexOf(current) !== -1 ? current : "";
+    model.disabled = models.length === 0;
   }
 
   document.querySelectorAll('select[data-role="type"]').forEach(function (sel) {
-    sel.addEventListener("change", function () { syncModel(sel); });
-    syncModel(sel);
+    sel.addEventListener("change", function () { syncModel(sel, false); });
+    syncModel(sel, true);
+  });
+
+  const COLS = {{ fields|map(attribute='col')|list|tojson }};
+
+  // ---- Remember which table rows have been edited (ids of rows) ----
+  const dirtyRows = new Set();
+
+  function markDirty(e) {
+    const form = e.target.form;
+    if (!form || form.id.charAt(0) !== "u") return;   // only table-row forms
+    dirtyRows.add(form.id.slice(1));
+    const tr = e.target.closest("tr");
+    if (tr) tr.classList.add("dirty");
+  }
+  document.addEventListener("input", markDirty);
+  document.addEventListener("change", markDirty);
+
+  // ---- Save every edited row in one request ----
+  function saveAllDirty() {
+    const ids = Array.from(dirtyRows);
+    const forms = ids.map(function (id) { return document.getElementById("u" + id); });
+
+    // Run the browser's "required" validation on every edited row first
+    for (const f of forms) {
+      if (!f.checkValidity()) { f.reportValidity(); return; }
+    }
+
+    const bulk = document.createElement("form");
+    bulk.method = "post";
+    bulk.action = {{ url_for('update_all')|tojson }};
+    function addInput(name, value) {
+      const i = document.createElement("input");
+      i.type = "hidden"; i.name = name; i.value = value;
+      bulk.appendChild(i);
+    }
+    addInput("csrf_token", document.querySelector('input[name="csrf_token"]').value);
+    ids.forEach(function (id, n) {
+      addInput("ids", id);
+      COLS.forEach(function (c) { addInput(c + "_" + id, forms[n].elements[c].value); });
+    });
+    document.body.appendChild(bulk);
+    bulk.submit();
+  }
+
+  // Ctrl+S (or Cmd+S on Mac):
+  //  - focus is in the Add form        -> add the new station
+  //  - one or more rows were edited    -> save ALL edited rows
+  //  - otherwise                       -> add the new station
+  document.addEventListener("keydown", function (e) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();  // stop the browser's "Save page" dialog
+      const addForm = document.getElementById("addForm");
+      const el = document.activeElement;
+      const inAddForm = el && el.form === addForm;
+
+      if (!inAddForm && dirtyRows.size > 0) {
+        saveAllDirty();
+      } else {
+        addForm.requestSubmit();  // keeps the "required" validation
+      }
+    }
   });
 </script>
 
@@ -467,7 +543,7 @@ def stations():
     return render_template_string(
         PAGE,
         stations=rows, error=error, fields=FIELDS, id_col=ID_COL,
-        type_col=TYPE_COL, model_col=MODEL_COL, model_type=MODEL_TYPE,
+        type_col=TYPE_COL, model_col=MODEL_COL, models_by_type=MODELS_BY_TYPE,
         username=session.get("user"),
     )
 
@@ -489,6 +565,34 @@ def update(station_id):
         run_write(UPDATE_SQL, values + [station_id], "Station updated.")
     else:
         flash("Station name is required.", "error")
+    return redirect(url_for("stations"))
+
+
+@app.route("/update_all", methods=["POST"])
+def update_all():
+    """Save several edited stations in one go (all or nothing)."""
+    ids = [int(x) for x in request.form.getlist("ids") if x.isdigit()]
+    if not ids:
+        flash("No changes to save.", "error")
+        return redirect(url_for("stations"))
+
+    batch = []
+    for sid in ids:
+        values = form_values(f"_{sid}")
+        if not values[COLS.index(REQUIRED_COL)]:
+            flash(f"Station {sid}: name is required. Nothing was saved.", "error")
+            return redirect(url_for("stations"))
+        batch.append(values + [sid])
+
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor()
+            for params in batch:
+                cur.execute(UPDATE_SQL, params)
+            conn.commit()
+        flash(f"{len(batch)} station(s) updated.", "success")
+    except Exception as e:
+        flash(f"Database error: {e}", "error")
     return redirect(url_for("stations"))
 
 
